@@ -142,7 +142,7 @@ Each of these has a file in `backend/app/integrations/` with the next steps, and
 
 ## Going live
 
-The live server is AWS EC2 at **https://livetestingserver.com**. Every push to `main` runs the tests, builds the Docker images and deploys them through GitHub Actions. Your keys are kept in GitHub Secrets, files in S3, and Redis runs the job queue and a cache. The one-time AWS, DNS and GitHub setup is step by step in [`devops/README.md`](devops/README.md).
+The live server is AWS EC2 at **https://livetestingserver.com**. Every push to `main` runs the tests, builds the Docker images and deploys them through GitHub Actions. Your keys are kept in GitHub Secrets, files in S3, and Redis runs the job queue and a cache. The one-time AWS, DNS and GitHub setup is step by step in [`devops/README.md`](devops/README.md). To test all your keys at once, run **Actions → Check API keys** in GitHub.
 
 ## If something's wrong
 

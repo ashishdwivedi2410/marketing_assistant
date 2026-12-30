@@ -9,10 +9,13 @@ Everything for running marketing-driver in Docker: on your own machine, and on t
 | `docker/` | The two Dockerfiles (backend and frontend), used both locally and by GitHub Actions |
 | `caddy/Caddyfile` | HTTPS for livetestingserver.com; `/api` goes to the backend, everything else to the dashboard |
 | `env/production.env.example` | The deploy-only settings (domain, passwords, S3 bucket) and which ones are required |
-| `scripts/` | `setup-ec2.sh` (once), `deploy.sh` (every deploy), `backup-db.sh` (nightly), `write_env.py` (builds the server's `.env`) |
+| `scripts/` | `setup-ec2.sh` (once), `deploy.sh` (every deploy), `backup-db.sh` (nightly), `write_env.py` (builds the server's `.env`), `check_keys.py` (tests your keys) |
 | `aws/` | The IAM policy for the server and the S3 lifecycle rule |
-| `tests/` | Checks for `write_env.py` (run by GitHub Actions) |
-| `../.github/workflows/deploy.yml` | Tests, image builds and deploys. It's the only file outside this folder, because GitHub only reads workflows from `.github/workflows/` |
+| `tests/` | Checks for `write_env.py` and `check_keys.py` (run by GitHub Actions) |
+| `../.github/workflows/deploy.yml` | Tests, image builds and deploys |
+| `../.github/workflows/check-keys.yml` | Tests all your API keys when you run it by hand (see "Check your keys") |
+
+The two workflows are the only files outside this folder, because GitHub only reads workflows from `.github/workflows/`.
 
 ## How it fits together
 
@@ -171,13 +174,31 @@ gh secret set OPENAI_API_KEY
 gh variable set S3_BUCKET --body marketing-driver-files-yourname
 ```
 
-### 8. First deploy
+### 8. Check your keys
+
+Before the first deploy, go to **Actions → Check API keys → Run workflow**. It tests every key with a small, safe request:
+- one tiny message to each AI text model, costing well under one US cent in total
+- look-ups for everything else
+- an SSH login to the server with the deploy key
+
+Nothing is posted, rendered or uploaded. When it finishes, open the run to see a table:
+
+| Mark | Meaning |
+| --- | --- |
+| ✅ works | The key is good |
+| ❌ failed | The key is wrong, or a model name, avatar ID or setting doesn't exist. The details say which. The run fails |
+| 🟡 check | The key looks right, but something needs a look (for example, Reddit often blocks GitHub's machines, or the site isn't deployed yet) |
+| ⚪ not set | You haven't added that secret. That's fine for anything you don't use |
+
+Pick "ai", "media", "platforms" or "deploy" to test just one group. Run it again any time you add or change a key. To test the keys in your own `backend/.env` instead: `python devops/scripts/check_keys.py`.
+
+### 9. First deploy
 
 Push to `main`, or go to the **Actions** tab → **Test and deploy** → **Run workflow**. You'll see three jobs: Tests → Build images → Deploy to EC2. The first deploy takes a few minutes, because the server downloads the images and Caddy fetches the certificate.
 
 Then open **https://livetestingserver.com** and create your account.
 
-### 9. Platform logins
+### 10. Platform logins
 
 In each platform's developer console, set the login redirect URL to:
 ```
@@ -228,6 +249,7 @@ docker compose -f docker-compose.prod.yml start api worker
 | What you see | What to check |
 | --- | --- |
 | The deploy stops with "X is required" | Add that GitHub Secret or Variable (step 7) |
+| You're not sure a key is right | Run **Actions → Check API keys** (step 8) |
 | `Permission denied (publickey)` | `deploy_key.pub` isn't in the server's `~/.ssh/authorized_keys`, or `EC2_USER` is wrong |
 | The site doesn't load, or there's a certificate error | DNS doesn't point at the Elastic IP yet (`dig +short livetestingserver.com`). Run `docker compose -f docker-compose.prod.yml logs caddy`. After fixing DNS: `docker compose -f docker-compose.prod.yml restart caddy` |
 | 502 Bad Gateway | The API isn't running: `docker compose -f docker-compose.prod.yml logs --tail=100 api` |

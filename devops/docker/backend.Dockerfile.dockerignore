@@ -1,0 +1,11 @@
+# What never gets sent to the backend image build (Docker reads this file because it's
+# named after the Dockerfile).
+.env
+.env.*
+!.env.example
+.venv
+venv
+**/__pycache__
+.pytest_cache
+.ruff_cache
+tests

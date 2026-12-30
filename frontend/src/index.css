@@ -1,0 +1,62 @@
+@import "tailwindcss";
+@import "@fontsource-variable/archivo/wdth.css";
+
+/* Colours come from the six teams in the agent diagram; each team keeps its colour everywhere. */
+@theme {
+  --font-sans: "Archivo Variable", ui-sans-serif, system-ui, sans-serif;
+
+  --color-ink: #0d1424;
+  --color-panel: #141d31;
+  --color-raised: #1b2640;
+  --color-line: #25314a;
+  --color-text: #e8edf7;
+  --color-muted: #8b97b0;
+  --color-faint: #5d6a85;
+  --color-focus: #9cc2ff;
+  --color-danger: #ff6b6b;
+
+  --color-t1: #4c8dff; /* 01 Researcher */
+  --color-t2: #f2a33a; /* 02 Competitor */
+  --color-t3: #a27bff; /* 03 Script & Hook */
+  --color-t4: #f2618f; /* 04 Video Gen */
+  --color-t5: #2cc5d9; /* 05 Editor */
+  --color-t6: #4cc97a; /* 06 Approval */
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-ink text-text font-sans antialiased;
+    font-size: 15px;
+    line-height: 1.5;
+  }
+  h1,
+  h2,
+  h3 {
+    font-stretch: 80%;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    line-height: 1.15;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  input,
+  select,
+  textarea {
+    @apply rounded-md border border-line bg-ink px-3 py-2 text-text placeholder:text-faint;
+  }
+  input[type="checkbox"] {
+    @apply size-4 p-0 accent-t6;
+  }
+}
+
+@utility condensed {
+  font-stretch: 78%;
+}
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}

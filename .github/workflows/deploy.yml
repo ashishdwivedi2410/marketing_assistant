@@ -1,0 +1,218 @@
+# Tests every push and pull request. On main it also builds the Docker images and deploys
+# them to the EC2 server at https://livetestingserver.com.
+# Everything it uses is explained in devops/README.md.
+#
+# To roll back: Actions tab -> "Test and deploy" -> Run workflow -> enter the commit SHA of an
+# earlier good build (the list is in /opt/marketing-driver/deployed-tags.log on the server).
+
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Roll back to an earlier build: its commit SHA. Leave empty to test, build and deploy main."
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false   # never stop a deploy halfway
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    if: inputs.image_tag == ''
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: marketing_driver_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/marketing_driver_test
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements*.txt
+            ai-agents/requirements.txt
+
+      - name: Install ffmpeg (the end-to-end test renders a real video)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-liberation
+
+      - name: Install Python packages
+        run: pip install -r backend/requirements-dev.txt -r ai-agents/requirements.txt
+
+      - name: Backend tests
+        working-directory: backend
+        run: python -m pytest -q
+
+      - name: Agent tests
+        working-directory: ai-agents
+        run: python -m pytest -q
+
+      - name: DevOps checks (the .env writer)
+        run: python -m pytest -q devops/tests
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend build
+        working-directory: frontend
+        run: npm ci && npm run build
+
+  build:
+    name: Build images
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # push to GitHub Container Registry
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image names (GitHub Container Registry needs lower case)
+        run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/marketing-driver" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Backend image (API, worker, the 30 agents, migrations)
+        uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          file: ./devops/docker/backend.Dockerfile
+          build-contexts: |
+            ai-agents=./ai-agents
+            database=./database
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-backend:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-backend:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Frontend image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          file: ./devops/docker/frontend.Dockerfile
+          build-args: |
+            VITE_API_URL=https://${{ vars.DOMAIN || 'livetestingserver.com' }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-frontend:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy:
+    name: Deploy to EC2
+    needs: [test, build]
+    # Runs after a successful build on main, or straight away for a rollback.
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.image_tag != ''))
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ vars.DOMAIN || 'livetestingserver.com' }}
+    permissions:
+      contents: read
+      packages: read   # lets the server pull the images during this deploy
+    env:
+      TAG: ${{ inputs.image_tag || github.sha }}
+      DOMAIN: ${{ vars.DOMAIN || 'livetestingserver.com' }}
+      APP_DIR: /opt/marketing-driver
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the server's .env from GitHub Secrets and Variables
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          python3 devops/scripts/write_env.py --out "$RUNNER_TEMP/server.env" \
+            --names backend/.env.example \
+            --defaults devops/env/production.env.example \
+            --set "IMAGE_OWNER=${GITHUB_REPOSITORY_OWNER,,}" \
+            --set "IMAGE_TAG=${TAG}"
+
+      - name: Set up SSH to the server
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "::error::Add the EC2_HOST and EC2_SSH_KEY secrets (see devops/README.md)"; exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "$EC2_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -H "$EC2_HOST" > ~/.ssh/known_hosts 2>/dev/null
+            echo "::warning::Add an EC2_KNOWN_HOSTS secret so the server's identity is checked (see devops/README.md)"
+          fi
+          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  ServerAliveInterval 30\n' \
+            "$EC2_HOST" "$EC2_USER" > ~/.ssh/config
+
+      - name: Copy the files to the server
+        run: |
+          # shellcheck disable=SC2029  # $APP_DIR is meant to expand here, before ssh sends the command
+          ssh server "mkdir -p $APP_DIR/caddy $APP_DIR/scripts"
+          scp -q devops/docker-compose.prod.yml "server:$APP_DIR/docker-compose.prod.yml"
+          scp -q devops/caddy/Caddyfile "server:$APP_DIR/caddy/Caddyfile"
+          scp -q devops/scripts/deploy.sh devops/scripts/backup-db.sh "server:$APP_DIR/scripts/"
+          scp -q "$RUNNER_TEMP/server.env" "server:$APP_DIR/.env.new"
+          # shellcheck disable=SC2029
+          ssh server "chmod 600 $APP_DIR/.env.new && mv $APP_DIR/.env.new $APP_DIR/.env && chmod +x $APP_DIR/scripts/*.sh"
+          rm -f "$RUNNER_TEMP/server.env"
+
+      - name: Deploy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          # shellcheck disable=SC2029  # $APP_DIR and $GHCR_USER are meant to expand here, before ssh
+          printf '%s' "$GHCR_TOKEN" | ssh server "docker login ghcr.io -u '$GHCR_USER' --password-stdin" >/dev/null
+          set +e
+          # shellcheck disable=SC2029
+          ssh server "$APP_DIR/scripts/deploy.sh"
+          status=$?
+          ssh server "docker logout ghcr.io" >/dev/null 2>&1
+          exit $status
+
+      - name: Check the live site
+        run: |
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "https://$DOMAIN/health"
+          echo
+          echo "Live: https://$DOMAIN (build $TAG)"

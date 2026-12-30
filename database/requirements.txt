@@ -1,0 +1,5 @@
+# For migrations and seeds (the backend's requirements already include these)
+sqlalchemy[asyncio]>=2.0
+asyncpg>=0.29
+alembic>=1.13
+bcrypt>=4.1

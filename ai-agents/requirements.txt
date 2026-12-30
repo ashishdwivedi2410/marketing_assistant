@@ -1,0 +1,4 @@
+# The agents run inside the backend worker, so the backend's packages are needed too:
+#   pip install -r ../backend/requirements-dev.txt
+httpx>=0.27
+imageio-ffmpeg>=0.5   # only if ffmpeg isn't installed on the machine

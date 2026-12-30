@@ -1,0 +1,5 @@
+# What never gets sent to the frontend image build.
+node_modules
+dist
+.env
+.env.*

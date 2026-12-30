@@ -1,0 +1,94 @@
+# Starts the whole app on your own machine with one command (from the repo root):
+#
+#   docker compose -f devops/docker-compose.yml up --build
+#
+# Then open http://localhost:5173 and create an account.
+# Needs Docker Compose 2.24 or newer. Your keys go in backend/.env (copy backend/.env.example).
+# For the live server, see docker-compose.prod.yml and README.md in this folder.
+
+name: marketing-driver
+
+# Postgres and Redis come from the database folder, so their settings live in one place.
+include:
+  - ../database/docker-compose.yml
+
+# Shared by the three backend services below: one image holds the backend, the 30 agents and the database code.
+x-backend: &backend
+  image: marketing-driver-backend:local
+  build:
+    context: ../backend
+    dockerfile: ../devops/docker/backend.Dockerfile
+    additional_contexts:
+      ai-agents: ../ai-agents
+      database: ../database
+  env_file:
+    - path: ../backend/.env
+      required: false
+  # These win over backend/.env, so the containers always find each other.
+  environment:
+    STORE_BACKEND: postgres
+    DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/marketing_driver
+    QUEUE_ENABLED: "true"
+    REDIS_URL: redis://redis:6379/0
+    CACHE_URL: redis://redis:6379/1   # locally the cache shares Redis (database 1); production gives it its own
+    AI_AGENTS_PATH: /app/ai-agents
+    AI_AGENTS_MEDIA_DIR: /data/media
+
+services:
+  # Creates or updates the tables, then exits.
+  migrate:
+    <<: *backend
+    working_dir: /app/database
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The API the frontend talks to: http://localhost:8000 (API docs at /docs).
+  api:
+    <<: *backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - media:/data/media
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+
+  # Runs the 30 agents, posting and stats jobs from the Redis queue.
+  worker:
+    <<: *backend
+    command: ["arq", "app.workers.worker.WorkerSettings"]
+    volumes:
+      - media:/data/media   # the API serves the videos the worker makes
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  # The dashboard: http://localhost:5173
+  frontend:
+    image: marketing-driver-frontend:local
+    build:
+      context: ../frontend
+      dockerfile: ../devops/docker/frontend.Dockerfile
+      args:
+        # Where the browser finds the API. Change it and rebuild if the API runs somewhere else.
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  media:   # finished videos and covers when S3 isn't set up

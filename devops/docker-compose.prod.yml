@@ -1,0 +1,154 @@
+# Production on the EC2 server: https://livetestingserver.com
+#
+# You don't run this by hand at first: on every push to main, GitHub Actions copies this file,
+# caddy/Caddyfile and scripts/ to /opt/marketing-driver on the server, writes .env there from
+# your GitHub Secrets, and runs scripts/deploy.sh. To look around on the server:
+#   cd /opt/marketing-driver && docker compose -f docker-compose.prod.yml ps
+#
+# Images come from GitHub Container Registry, tagged with the commit they were built from
+# (IMAGE_OWNER and IMAGE_TAG are in .env).
+
+name: marketing-driver
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Shared by the API, the worker and the migrations: one image with the backend, the 30 agents and the database code.
+x-backend: &backend
+  image: ghcr.io/${IMAGE_OWNER:?set IMAGE_OWNER in .env}/marketing-driver-backend:${IMAGE_TAG:?set IMAGE_TAG in .env}
+  env_file: .env
+  # These win over .env, so the services always find each other.
+  environment:
+    ENVIRONMENT: production
+    STORE_BACKEND: postgres
+    DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/marketing_driver
+    QUEUE_ENABLED: "true"
+    REDIS_URL: redis://redis:6379/0
+    CACHE_URL: redis://cache:6379/0
+    PUBLIC_BASE_URL: https://${DOMAIN:?set DOMAIN}
+    FRONTEND_URL: https://${DOMAIN}
+    CORS_ORIGINS: '["https://${DOMAIN}"]'
+    AI_AGENTS_PATH: /app/ai-agents
+    AI_AGENTS_MEDIA_DIR: /data/media
+    WEB_CONCURRENCY: "2"   # API processes
+  volumes:
+    - media:/data/media    # only used if S3 isn't set up
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  # HTTPS in front of everything. Gets and renews the Let's Encrypt certificate by itself.
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data       # certificates: keep this volume, or Caddy has to ask Let's Encrypt again
+      - caddy_config:/config
+    depends_on:
+      - frontend
+      - api
+    restart: unless-stopped
+    logging: *logging
+
+  frontend:
+    image: ghcr.io/${IMAGE_OWNER}/marketing-driver-frontend:${IMAGE_TAG}
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    <<: *backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+
+  # Runs the 30 agents, posting and stats pulls from the Redis queue.
+  worker:
+    <<: *backend
+    command: ["arq", "app.workers.worker.WorkerSettings"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+
+  # Database migrations. scripts/deploy.sh runs this before starting the new version.
+  migrate:
+    <<: *backend
+    profiles: ["tools"]
+    working_dir: /app/database
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: marketing_driver
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d marketing_driver"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    logging: *logging
+
+  # The job queue. Saved to disk (appendonly) and never drops keys, so queued jobs survive restarts.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    logging: *logging
+
+  # The cache. Its own Redis: kept in memory only, and when it's full it drops the least-used entries.
+  cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  pgdata:
+  redisdata:
+  media:
+  caddy_data:
+  caddy_config:
